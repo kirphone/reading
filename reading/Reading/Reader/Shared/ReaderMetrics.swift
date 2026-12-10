@@ -42,14 +42,24 @@ nonisolated enum ReaderPageMode: String, CaseIterable, Codable, Hashable, Sendab
         }
     }
 
+    @MainActor
     static func resolved(from rawValue: String) -> ReaderPageMode {
-        ReaderPageMode(rawValue: rawValue) ?? .twoPage
+        ReaderPageMode(rawValue: rawValue) ?? ReaderPreferences.defaultPageMode
     }
 }
 
 nonisolated enum ReaderPreferences {
     static let pageModeUserDefaultsKey = "reading.reader.pageMode"
-    static let defaultPageModeRawValue = ReaderPageMode.twoPage.rawValue
+
+    @MainActor
+    static var defaultPageMode: ReaderPageMode {
+        UIDevice.current.userInterfaceIdiom == .phone ? .singlePage : .twoPage
+    }
+
+    @MainActor
+    static var defaultPageModeRawValue: String {
+        defaultPageMode.rawValue
+    }
 }
 
 nonisolated enum ReaderSpreadMetrics {
