@@ -605,13 +605,6 @@ final class ReaderPDFTextSelectionOverlayView: UIView, UITextInput, UITextIntera
         onSelectionStateChanged?(active)
     }
 
-    private static let lineBreakHyphens: Set<Unicode.Scalar> = [
-        "-",        // U+002D HYPHEN-MINUS
-        "\u{00AD}", // U+00AD SOFT HYPHEN
-        "\u{2010}", // U+2010 HYPHEN
-        "\u{2011}"  // U+2011 NON-BREAKING HYPHEN
-    ]
-
     private static func formattedForCopy(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .newlines)
         guard !trimmed.isEmpty else { return "" }
@@ -630,7 +623,7 @@ final class ReaderPDFTextSelectionOverlayView: UIView, UITextInput, UITextIntera
                 continue
             } else {
                 if pendingNewline {
-                    if shouldJoinHyphenatedWord(endingWith: scalars, nextScalar: scalar) {
+                    if scalars.last == "\u{00AD}" {
                         scalars.removeLast()
                     } else {
                         scalars.append(" ")
@@ -642,26 +635,5 @@ final class ReaderPDFTextSelectionOverlayView: UIView, UITextInput, UITextIntera
         }
 
         return String(String.UnicodeScalarView(scalars))
-    }
-
-    private static func shouldJoinHyphenatedWord(
-        endingWith scalars: [Unicode.Scalar],
-        nextScalar: Unicode.Scalar
-    ) -> Bool {
-        guard scalars.count >= 2,
-              let last = scalars.last,
-              lineBreakHyphens.contains(last) else {
-            return false
-        }
-        let beforeHyphen = scalars[scalars.count - 2]
-        guard CharacterSet.letters.contains(beforeHyphen),
-              CharacterSet.letters.contains(nextScalar) else {
-            return false
-        }
-        if CharacterSet.lowercaseLetters.contains(nextScalar) {
-            return true
-        }
-        return CharacterSet.uppercaseLetters.contains(beforeHyphen)
-            && CharacterSet.uppercaseLetters.contains(nextScalar)
     }
 }

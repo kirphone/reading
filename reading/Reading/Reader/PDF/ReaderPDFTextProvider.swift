@@ -349,6 +349,25 @@ nonisolated private struct FakeOCRSpaceCandidate: Sendable {
     let joinedWord: String
 }
 
+nonisolated private struct CrossLineHyphenCandidate: Sendable {
+    let prevLetterOffset: Int
+    let hyphenOffset: Int
+    let nextLetterOffset: Int
+    let leftWord: String
+    let rightWord: String
+    let isSoftHyphen: Bool
+}
+
+nonisolated private enum CrossLineHyphenResolution: Sendable {
+    case joinWord
+    case separateWithDash
+}
+
+nonisolated private struct ResolvedCrossLineHyphen: Sendable {
+    let candidate: CrossLineHyphenCandidate
+    let resolution: CrossLineHyphenResolution
+}
+
 nonisolated private enum ExtractedPDFPageResult: Sendable {
     case ready(ReaderPDFPageTextAvailability)
     case needsSpellCheck(
@@ -357,7 +376,8 @@ nonisolated private enum ExtractedPDFPageResult: Sendable {
         validVisibleChars: Int,
         visualLineBreakOffsets: IndexSet,
         languageCode: String,
-        candidates: [FakeOCRSpaceCandidate]
+        fakeSpaceCandidates: [FakeOCRSpaceCandidate],
+        hyphenCandidates: [CrossLineHyphenCandidate]
     )
 }
 
@@ -369,25 +389,56 @@ private enum PDFTextSpellChecker {
         for candidates: [FakeOCRSpaceCandidate],
         languageCode: String
     ) -> IndexSet {
-        guard let language = resolveLanguage(for: languageCode) else {
+        guard !candidates.isEmpty, let language = resolveLanguage(for: languageCode) else {
             return IndexSet()
         }
         var confirmed = IndexSet()
         for candidate in candidates {
-            let length = (candidate.joinedWord as NSString).length
-            guard length >= 2 else { continue }
-            let misspelled = shared.rangeOfMisspelledWord(
-                in: candidate.joinedWord,
-                range: NSRange(location: 0, length: length),
-                startingAt: 0,
-                wrap: false,
-                language: language
-            )
-            if misspelled.location == NSNotFound {
-                confirmed.insert(candidate.offset)
+            guard (candidate.joinedWord as NSString).length >= 2,
+                  isValidWord(candidate.joinedWord, language: language) else {
+                continue
             }
+            confirmed.insert(candidate.offset)
         }
         return confirmed
+    }
+
+    static func resolveCrossLineHyphens(
+        _ candidates: [CrossLineHyphenCandidate],
+        languageCode: String
+    ) -> [ResolvedCrossLineHyphen] {
+        guard !candidates.isEmpty else { return [] }
+        let resolvedLanguage = resolveLanguage(for: languageCode)
+        return candidates.map { candidate in
+            if candidate.isSoftHyphen {
+                return ResolvedCrossLineHyphen(candidate: candidate, resolution: .joinWord)
+            }
+            guard let language = resolvedLanguage else {
+                return ResolvedCrossLineHyphen(candidate: candidate, resolution: .joinWord)
+            }
+            let joined = candidate.leftWord + candidate.rightWord
+            if isValidWord(joined, language: language) {
+                return ResolvedCrossLineHyphen(candidate: candidate, resolution: .joinWord)
+            }
+            if isValidWord(candidate.leftWord, language: language)
+                && isValidWord(candidate.rightWord, language: language) {
+                return ResolvedCrossLineHyphen(candidate: candidate, resolution: .separateWithDash)
+            }
+            return ResolvedCrossLineHyphen(candidate: candidate, resolution: .joinWord)
+        }
+    }
+
+    private static func isValidWord(_ word: String, language: String) -> Bool {
+        let length = (word as NSString).length
+        guard length >= 1 else { return false }
+        let misspelled = shared.rangeOfMisspelledWord(
+            in: word,
+            range: NSRange(location: 0, length: length),
+            startingAt: 0,
+            wrap: false,
+            language: language
+        )
+        return misspelled.location == NSNotFound
     }
 
     private static func resolveLanguage(for code: String) -> String? {
@@ -469,15 +520,26 @@ nonisolated final class ReaderPDFTextProvider: @unchecked Sendable {
             let validVisibleChars,
             var visualLineBreakOffsets,
             let languageCode,
-            let candidates
+            let fakeSpaceCandidates,
+            let hyphenCandidates
         ):
-            let confirmedSpaces = await MainActor.run {
-                PDFTextSpellChecker.confirmedWordOffsets(for: candidates, languageCode: languageCode)
+            let (confirmedSpaces, resolvedHyphens) = await MainActor.run {
+                (
+                    PDFTextSpellChecker.confirmedWordOffsets(
+                        for: fakeSpaceCandidates,
+                        languageCode: languageCode
+                    ),
+                    PDFTextSpellChecker.resolveCrossLineHyphens(
+                        hyphenCandidates,
+                        languageCode: languageCode
+                    )
+                )
             }
-            if !confirmedSpaces.isEmpty {
-                Self.removeOffsets(
-                    confirmedSpaces,
-                    from: &combinedText,
+            if !confirmedSpaces.isEmpty || !resolvedHyphens.isEmpty {
+                Self.applyTextRepairs(
+                    removingOffsets: confirmedSpaces,
+                    resolvedHyphens: resolvedHyphens,
+                    combinedText: &combinedText,
                     charRects: &charRects,
                     visualLineBreakOffsets: &visualLineBreakOffsets
                 )
@@ -791,21 +853,41 @@ nonisolated final class ReaderPDFTextProvider: @unchecked Sendable {
             }
         }
 
-        if !candidateFakeSpaceOffsets.isEmpty,
-           let languageCode = Self.dominantLanguageCode(for: combinedText) {
-            let candidates = Self.collectFakeOCRSpaceCandidates(
+        let fakeSpaceCandidates = candidateFakeSpaceOffsets.isEmpty
+            ? []
+            : Self.collectFakeOCRSpaceCandidates(
                 at: candidateFakeSpaceOffsets,
                 in: combinedText,
                 charRectCount: charRects.count
             )
-            if !candidates.isEmpty {
+        let hyphenCandidates = Self.collectCrossLineHyphenCandidates(
+            in: combinedText,
+            charRects: charRects,
+            visualLineBreakOffsets: visualLineBreakOffsets
+        )
+
+        if !fakeSpaceCandidates.isEmpty || !hyphenCandidates.isEmpty {
+            if let languageCode = Self.dominantLanguageCode(for: combinedText) {
                 return .needsSpellCheck(
                     combinedText: combinedText,
                     charRects: charRects,
                     validVisibleChars: validVisibleChars,
                     visualLineBreakOffsets: visualLineBreakOffsets,
                     languageCode: languageCode,
-                    candidates: candidates
+                    fakeSpaceCandidates: fakeSpaceCandidates,
+                    hyphenCandidates: hyphenCandidates
+                )
+            }
+            if !hyphenCandidates.isEmpty {
+                let fallbackResolved = hyphenCandidates.map {
+                    ResolvedCrossLineHyphen(candidate: $0, resolution: .joinWord)
+                }
+                Self.applyTextRepairs(
+                    removingOffsets: IndexSet(),
+                    resolvedHyphens: fallbackResolved,
+                    combinedText: &combinedText,
+                    charRects: &charRects,
+                    visualLineBreakOffsets: &visualLineBreakOffsets
                 )
             }
         }
@@ -906,17 +988,215 @@ nonisolated final class ReaderPDFTextProvider: @unchecked Sendable {
         return candidates
     }
 
-    private static func removeOffsets(
-        _ spacesToRemove: IndexSet,
-        from combinedText: inout String,
+    /// Collects cross-line hyphenation candidates (`"expla-\nnations"`, `"form-\nthe"`) whose two
+    /// lines are visually consecutive in the same column, ready for `UITextChecker` disambiguation.
+    private static func collectCrossLineHyphenCandidates(
+        in combinedText: String,
+        charRects: [CGRect],
+        visualLineBreakOffsets: IndexSet
+    ) -> [CrossLineHyphenCandidate] {
+        let nsText = combinedText as NSString
+        let utf16Length = min(nsText.length, charRects.count)
+        guard utf16Length >= 4 else { return [] }
+
+        var candidates: [CrossLineHyphenCandidate] = []
+
+        for newlineOffset in 1..<(utf16Length - 1) where isNewline(nsText.character(at: newlineOffset)) {
+            var hyphenOffset = newlineOffset - 1
+            while hyphenOffset > 0 && isWhitespace(nsText.character(at: hyphenOffset)) {
+                hyphenOffset -= 1
+            }
+            guard hyphenOffset > 0 else { continue }
+            let hyphenUnit = nsText.character(at: hyphenOffset)
+            guard isLineBreakHyphen(hyphenUnit) else { continue }
+
+            let prevLetterOffset = hyphenOffset - 1
+            var prevBaseOffset = prevLetterOffset
+            while prevBaseOffset > 0,
+                  let scalar = UnicodeScalar(nsText.character(at: prevBaseOffset)),
+                  CharacterSet.nonBaseCharacters.contains(scalar) {
+                prevBaseOffset -= 1
+            }
+            guard let prevScalar = UnicodeScalar(nsText.character(at: prevBaseOffset)),
+                  CharacterSet.letters.contains(prevScalar) else {
+                continue
+            }
+
+            var nextLetterOffset = newlineOffset + 1
+            while nextLetterOffset < utf16Length && isWhitespace(nsText.character(at: nextLetterOffset)) {
+                nextLetterOffset += 1
+            }
+            guard nextLetterOffset < utf16Length,
+                  let nextScalar = UnicodeScalar(nsText.character(at: nextLetterOffset)),
+                  CharacterSet.letters.contains(nextScalar) else {
+                continue
+            }
+
+            let isValidWordCase = CharacterSet.lowercaseLetters.contains(nextScalar)
+                || (CharacterSet.uppercaseLetters.contains(prevScalar)
+                    && CharacterSet.uppercaseLetters.contains(nextScalar))
+            guard isValidWordCase else { continue }
+
+            let prevLineRect = visualLineBounds(
+                endingAt: hyphenOffset,
+                nsText: nsText,
+                charRects: charRects,
+                visualLineBreakOffsets: visualLineBreakOffsets
+            )
+            let nextLineRect = visualLineBounds(
+                startingAt: nextLetterOffset,
+                nsText: nsText,
+                utf16Length: utf16Length,
+                charRects: charRects,
+                visualLineBreakOffsets: visualLineBreakOffsets
+            )
+            guard !prevLineRect.isNull, !nextLineRect.isNull,
+                  prevLineRect.width > 0, prevLineRect.height > 0,
+                  nextLineRect.width > 0, nextLineRect.height > 0 else {
+                continue
+            }
+
+            let lineHeight = max(prevLineRect.height, nextLineRect.height)
+            let verticalGap = nextLineRect.minY - prevLineRect.maxY
+            let isConsecutiveLine = nextLineRect.midY > prevLineRect.midY
+                && verticalGap >= -lineHeight * 0.5
+                && verticalGap <= lineHeight * 1.5
+                && nextLineRect.minX <= prevLineRect.minX + max(lineHeight * 2.5, prevLineRect.width * 0.15)
+            guard isConsecutiveLine else { continue }
+
+            var leftStart = prevLetterOffset
+            while leftStart > 0,
+                  let scalar = UnicodeScalar(nsText.character(at: leftStart - 1)),
+                  CharacterSet.letters.contains(scalar) || CharacterSet.nonBaseCharacters.contains(scalar) {
+                leftStart -= 1
+            }
+
+            var rightEnd = nextLetterOffset
+            while rightEnd + 1 < utf16Length,
+                  let scalar = UnicodeScalar(nsText.character(at: rightEnd + 1)),
+                  CharacterSet.letters.contains(scalar) || CharacterSet.nonBaseCharacters.contains(scalar) {
+                rightEnd += 1
+            }
+
+            let leftWord = nsText.substring(with: NSRange(location: leftStart, length: hyphenOffset - leftStart))
+            let rightWord = nsText.substring(with: NSRange(location: nextLetterOffset, length: (rightEnd - nextLetterOffset) + 1))
+            let isSoftHyphen = hyphenUnit == 0x00AD
+            if !isSoftHyphen,
+               (leftWord as NSString).length == 1,
+               (rightWord as NSString).length == 1,
+               CharacterSet.uppercaseLetters.contains(prevScalar) {
+                continue
+            }
+
+            candidates.append(
+                CrossLineHyphenCandidate(
+                    prevLetterOffset: prevLetterOffset,
+                    hyphenOffset: hyphenOffset,
+                    nextLetterOffset: nextLetterOffset,
+                    leftWord: leftWord,
+                    rightWord: rightWord,
+                    isSoftHyphen: isSoftHyphen
+                )
+            )
+        }
+
+        return candidates
+    }
+
+    private static func visualLineBounds(
+        endingAt endOffset: Int,
+        nsText: NSString,
+        charRects: [CGRect],
+        visualLineBreakOffsets: IndexSet
+    ) -> CGRect {
+        var lineStart = endOffset
+        while lineStart > 0 {
+            if visualLineBreakOffsets.contains(lineStart) {
+                break
+            }
+            if isNewline(nsText.character(at: lineStart - 1)) {
+                break
+            }
+            lineStart -= 1
+        }
+        var rect: CGRect = .null
+        for idx in lineStart...endOffset {
+            let charRect = charRects[idx]
+            guard charRect.width > 0, charRect.height > 0 else { continue }
+            rect = rect.isNull ? charRect : rect.union(charRect)
+        }
+        return rect
+    }
+
+    private static func visualLineBounds(
+        startingAt startOffset: Int,
+        nsText: NSString,
+        utf16Length: Int,
+        charRects: [CGRect],
+        visualLineBreakOffsets: IndexSet
+    ) -> CGRect {
+        var rect: CGRect = .null
+        for idx in startOffset..<utf16Length {
+            if idx > startOffset && visualLineBreakOffsets.contains(idx) {
+                break
+            }
+            if isNewline(nsText.character(at: idx)) {
+                break
+            }
+            let charRect = charRects[idx]
+            guard charRect.width > 0, charRect.height > 0 else { continue }
+            rect = rect.isNull ? charRect : rect.union(charRect)
+        }
+        return rect
+    }
+
+    private static func applyTextRepairs(
+        removingOffsets: IndexSet,
+        resolvedHyphens: [ResolvedCrossLineHyphen],
+        combinedText: inout String,
         charRects: inout [CGRect],
         visualLineBreakOffsets: inout IndexSet
     ) {
         let nsText = combinedText as NSString
         let utf16Length = min(nsText.length, charRects.count)
-        guard !spacesToRemove.isEmpty, utf16Length > 0 else { return }
+        guard utf16Length > 0, !removingOffsets.isEmpty || !resolvedHyphens.isEmpty else { return }
 
-        let newCapacity = max(0, utf16Length - spacesToRemove.count)
+        var offsetsToRemove = removingOffsets
+        var dashSeparatorOffsets = IndexSet()
+
+        for resolved in resolvedHyphens {
+            let candidate = resolved.candidate
+            guard candidate.prevLetterOffset >= 0,
+                  candidate.prevLetterOffset < candidate.hyphenOffset,
+                  candidate.hyphenOffset < candidate.nextLetterOffset,
+                  candidate.nextLetterOffset < utf16Length else {
+                continue
+            }
+
+            visualLineBreakOffsets.insert(candidate.nextLetterOffset)
+
+            switch resolved.resolution {
+            case .joinWord:
+                let prevRect = charRects[candidate.prevLetterOffset]
+                let hyphenRect = charRects[candidate.hyphenOffset]
+                if prevRect.width > 0, prevRect.height > 0,
+                   hyphenRect.width > 0, hyphenRect.height > 0,
+                   abs(hyphenRect.midY - prevRect.midY) <= max(prevRect.height, hyphenRect.height) * 0.65,
+                   hyphenRect.minX >= prevRect.minX - 0.01,
+                   hyphenRect.minX - prevRect.maxX <= 0.03 {
+                    charRects[candidate.prevLetterOffset] = prevRect.union(hyphenRect)
+                }
+                offsetsToRemove.insert(integersIn: candidate.hyphenOffset..<candidate.nextLetterOffset)
+
+            case .separateWithDash:
+                dashSeparatorOffsets.insert(candidate.hyphenOffset)
+                if candidate.hyphenOffset + 1 < candidate.nextLetterOffset {
+                    offsetsToRemove.insert(integersIn: (candidate.hyphenOffset + 1)..<candidate.nextLetterOffset)
+                }
+            }
+        }
+
+        let newCapacity = max(0, utf16Length + dashSeparatorOffsets.count * 2 - offsetsToRemove.count)
         let rebuiltText = NSMutableString(capacity: newCapacity)
         var rebuiltRects: [CGRect] = []
         rebuiltRects.reserveCapacity(newCapacity)
@@ -927,7 +1207,19 @@ nonisolated final class ReaderPDFTextProvider: @unchecked Sendable {
             if visualLineBreakOffsets.contains(oldIdx) {
                 rebuiltBreakOffsets.insert(rebuiltRects.count + (oldIdx - runStart))
             }
-            if spacesToRemove.contains(oldIdx) {
+            if dashSeparatorOffsets.contains(oldIdx) {
+                if oldIdx > runStart {
+                    rebuiltText.append(nsText.substring(with: NSRange(location: runStart, length: oldIdx - runStart)))
+                    rebuiltRects.append(contentsOf: charRects[runStart..<oldIdx])
+                }
+                rebuiltText.append(" ")
+                rebuiltRects.append(.zero)
+                rebuiltText.append(nsText.substring(with: NSRange(location: oldIdx, length: 1)))
+                rebuiltRects.append(charRects[oldIdx])
+                rebuiltText.append(" ")
+                rebuiltRects.append(.zero)
+                runStart = oldIdx + 1
+            } else if offsetsToRemove.contains(oldIdx) {
                 if oldIdx > runStart {
                     rebuiltText.append(nsText.substring(with: NSRange(location: runStart, length: oldIdx - runStart)))
                     rebuiltRects.append(contentsOf: charRects[runStart..<oldIdx])
@@ -1140,5 +1432,9 @@ nonisolated final class ReaderPDFTextProvider: @unchecked Sendable {
 
     private static func isWhitespace(_ codeUnit: unichar) -> Bool {
         codeUnit == 0x0020 || codeUnit == 0x0009 || codeUnit == 0x00A0
+    }
+
+    private static func isLineBreakHyphen(_ codeUnit: unichar) -> Bool {
+        codeUnit == 0x002D || codeUnit == 0x00AD || codeUnit == 0x2010 || codeUnit == 0x2011
     }
 }
